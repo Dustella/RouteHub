@@ -12,6 +12,10 @@ max_fetch_bytes = 8388608   # body of one outbound response
 max_request_bytes = 1048576 # incoming body handed to the script
 max_response_bytes = 8388608
 
+# Enables POST /-/reload with "Authorization: Bearer <token>". Remove to disable it.
+[admin]
+token = { env = "ROUTEHUB_ADMIN_TOKEN" }
+
 # Short link: /gh answers 302 Location: https://github.com/Dustella
 [[route]]
 path = "/gh"

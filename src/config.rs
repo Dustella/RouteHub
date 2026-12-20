@@ -15,6 +15,8 @@ use crate::engine;
 
 const REDIRECT_STATUSES: [u16; 5] = [301, 302, 303, 307, 308];
 const MIB: usize = 1024 * 1024;
+/// Paths under this prefix belong to RouteHub itself (`/-/health`, `/-/reload`).
+pub const RESERVED_PREFIX: &str = "/-/";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,8 +27,15 @@ struct RawConfig {
     max_concurrent_scripts: usize,
     #[serde(default)]
     limits: RawLimits,
+    admin: Option<RawAdmin>,
     #[serde(default, rename = "route")]
     routes: Vec<RawRoute>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAdmin {
+    token: SecretSource,
 }
 
 fn default_listen() -> SocketAddr {
@@ -137,6 +146,14 @@ pub struct Config {
     pub routes: Routes,
     /// The config file and every script: a change to any of them triggers a reload.
     pub watched: Vec<PathBuf>,
+    admin_token: Option<String>,
+}
+
+impl Config {
+    /// Bearer token for `POST /-/reload`; the endpoint is disabled without one.
+    pub fn admin_token(&self) -> Option<&str> {
+        self.admin_token.as_deref()
+    }
 }
 
 pub struct Route {
@@ -190,6 +207,8 @@ pub fn load(path: &Path) -> anyhow::Result<Config> {
     let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let raw: RawConfig = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
     ensure!(raw.max_concurrent_scripts > 0, "max_concurrent_scripts must be at least 1");
+    let admin_token = raw.admin.map(|admin| admin.token.resolve()).transpose().context("admin.token")?;
+    ensure!(admin_token.as_ref().is_none_or(|t| !t.is_empty()), "admin.token must not be empty");
     let base = path.parent().unwrap_or(Path::new("."));
 
     let mut watched = vec![path.to_path_buf()];
@@ -215,6 +234,7 @@ pub fn load(path: &Path) -> anyhow::Result<Config> {
         max_concurrent_scripts: raw.max_concurrent_scripts,
         routes: Routes { exact, prefixes },
         watched,
+        admin_token,
     })
 }
 
@@ -225,6 +245,7 @@ fn build_route(
     watched: &mut Vec<PathBuf>,
 ) -> anyhow::Result<Route> {
     ensure!(raw.path.starts_with('/'), "path must start with '/'");
+    ensure!(!raw.path.starts_with(RESERVED_PREFIX), "paths under {RESERVED_PREFIX} are reserved for RouteHub");
     if let Some(star) = raw.path.find('*') {
         ensure!(star == raw.path.len() - 1 && raw.path.ends_with("/*"), "'*' is only allowed as a trailing '/*'");
     }
@@ -321,6 +342,8 @@ mod tests {
     fn rejects_invalid_routes() {
         let cases = [
             ("[[route]]\npath = \"x\"\nredirect = \"/y\"", "must start with '/'"),
+            ("[[route]]\npath = \"/-/reload\"\nredirect = \"/y\"", "reserved for RouteHub"),
+            ("[admin]\ntoken = \"\"", "admin.token must not be empty"),
             ("[[route]]\npath = \"/a*b\"\nredirect = \"/y\"", "trailing '/*'"),
             ("[[route]]\npath = \"/a\"\nredirect = \"/y\"\nscript = \"ok.js\"", "not both"),
             ("[[route]]\npath = \"/a\"\nredirect = \"/y\"\nstatus = 200", "status must be one of"),

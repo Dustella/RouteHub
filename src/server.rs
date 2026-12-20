@@ -12,7 +12,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::header::{AUTHORIZATION, CONNECTION, CONTENT_LENGTH, LOCATION, TRANSFER_ENCODING};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
@@ -28,22 +28,28 @@ const RELOAD_POLL: Duration = Duration::from_secs(1);
 const TOKEN_PARAM: &str = "token";
 
 pub struct App {
+    config_path: PathBuf,
     config: ArcSwap<Config>,
     net: Net,
     script_slots: Arc<Semaphore>,
 }
 
 impl App {
-    pub fn new(config: Config) -> anyhow::Result<Self> {
+    pub fn load(config_path: PathBuf) -> anyhow::Result<Self> {
+        let config = config::load(&config_path)?;
         Ok(Self {
             script_slots: Arc::new(Semaphore::new(config.max_concurrent_scripts)),
             config: ArcSwap::from_pointee(config),
             net: Net::new()?,
+            config_path,
         })
     }
 
-    /// Swaps in a new configuration; `listen` and `max_concurrent_scripts` keep their startup values.
-    pub fn replace_config(&self, config: Config) {
+    /// Reads the config file again and swaps it in, returning the new route count. On error
+    /// the running configuration stays. `listen` and `max_concurrent_scripts` keep their
+    /// startup values.
+    pub fn reload(&self) -> anyhow::Result<usize> {
+        let config = config::load(&self.config_path)?;
         let current = self.config.load();
         if config.listen != current.listen {
             warn!(old = %current.listen, new = %config.listen, "changing listen needs a restart");
@@ -51,7 +57,9 @@ impl App {
         if config.max_concurrent_scripts != current.max_concurrent_scripts {
             warn!("changing max_concurrent_scripts needs a restart");
         }
+        let routes = config.routes.len();
         self.config.store(Arc::new(config));
+        Ok(routes)
     }
 }
 
@@ -61,11 +69,10 @@ pub fn router(app: Arc<App>) -> Router {
 
 /// Serves `config_path` until Ctrl-C, reloading it whenever it or one of its scripts changes.
 pub async fn run(config_path: PathBuf) -> anyhow::Result<()> {
-    let config = config::load(&config_path)?;
-    let listen = config.listen;
-    info!(routes = config.routes.len(), "loaded {}", config_path.display());
-    let app = Arc::new(App::new(config)?);
-    tokio::spawn(watch(app.clone(), config_path));
+    let app = Arc::new(App::load(config_path)?);
+    let listen = app.config.load().listen;
+    info!(routes = app.config.load().routes.len(), "loaded {}", app.config_path.display());
+    tokio::spawn(watch(app.clone()));
     let listener = TcpListener::bind(listen).await?;
     info!("listening on http://{listen}");
     axum::serve(listener, router(app).into_make_service_with_connect_info::<SocketAddr>())
@@ -76,29 +83,26 @@ pub async fn run(config_path: PathBuf) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Polls the config file and its scripts, swapping in a new configuration when any of
-/// them changes. A configuration that fails to load is logged and the previous one kept.
-pub async fn watch(app: Arc<App>, path: PathBuf) {
+/// Polls the config file and its scripts, reloading when any of them changes. A
+/// configuration that fails to load is logged and the previous one kept.
+pub async fn watch(app: Arc<App>) {
     let mut seen = fingerprint(&app.config.load().watched);
     let mut tick = tokio::time::interval(RELOAD_POLL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
-        let now = fingerprint(&app.config.load().watched);
-        if now == seen {
+        if fingerprint(&app.config.load().watched) == seen {
             continue;
         }
-        seen = now;
-        let path_ = path.clone();
-        match tokio::task::spawn_blocking(move || config::load(&path_)).await {
-            Ok(Ok(config)) => {
-                seen = fingerprint(&config.watched);
-                info!(routes = config.routes.len(), "reloaded {}", path.display());
-                app.replace_config(config);
-            }
+        let app_ = app.clone();
+        match tokio::task::spawn_blocking(move || app_.reload()).await {
+            Ok(Ok(routes)) => info!(routes, "reloaded {}", app.config_path.display()),
             Ok(Err(e)) => error!("reload failed, keeping the previous configuration: {e:#}"),
             Err(e) => error!("reload panicked, keeping the previous configuration: {e}"),
         }
+        // After a failed reload this is the unchanged config's file set at its new state,
+        // so the same broken edit is not retried every second.
+        seen = fingerprint(&app.config.load().watched);
     }
 }
 
@@ -122,8 +126,11 @@ async fn handle(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<Sock
     response
 }
 
-async fn dispatch(app: &App, config: &Config, peer: SocketAddr, request: Request) -> Response {
+async fn dispatch(app: &Arc<App>, config: &Config, peer: SocketAddr, request: Request) -> Response {
     let uri = request.uri().clone();
+    if let Some(endpoint) = uri.path().strip_prefix(config::RESERVED_PREFIX) {
+        return admin(app, config, endpoint, request.method(), request.headers()).await;
+    }
     let Some((route, rest)) = config.routes.find(uri.path()) else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -144,11 +151,47 @@ async fn dispatch(app: &App, config: &Config, peer: SocketAddr, request: Request
     }
 }
 
+/// `GET /-/health` always answers; `POST /-/reload` needs `Authorization: Bearer <admin.token>`
+/// and answers 404, like an unknown path, without it.
+async fn admin(app: &Arc<App>, config: &Config, endpoint: &str, method: &Method, headers: &HeaderMap) -> Response {
+    match (method, endpoint) {
+        (&Method::GET | &Method::HEAD, "health") => "ok\n".into_response(),
+        (&Method::POST, "reload") => {
+            let token_ok = config
+                .admin_token()
+                .is_some_and(|token| bearer(headers).is_some_and(|candidate| same_secret(candidate, token)));
+            if !token_ok {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            let app = app.clone();
+            match tokio::task::spawn_blocking(move || app.reload()).await {
+                Ok(Ok(routes)) => {
+                    info!(routes, "reloaded through /-/reload");
+                    format!("reloaded {routes} routes\n").into_response()
+                }
+                Ok(Err(e)) => {
+                    warn!("reload through /-/reload failed, keeping the previous configuration: {e:#}");
+                    (StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}\n")).into_response()
+                }
+                Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("reload panicked: {e}\n")).into_response(),
+            }
+        }
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers.get(AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")
+}
+
+fn same_secret(candidate: &str, secret: &str) -> bool {
+    bool::from(candidate.as_bytes().ct_eq(secret.as_bytes()))
+}
+
 fn authorized(headers: &HeaderMap, query: &str, token: &str) -> bool {
-    let matches = |candidate: &str| bool::from(candidate.as_bytes().ct_eq(token.as_bytes()));
-    let bearer = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
-    bearer.is_some_and(matches)
-        || form_urlencoded::parse(query.as_bytes()).any(|(name, value)| name == TOKEN_PARAM && matches(&value))
+    bearer(headers).is_some_and(|candidate| same_secret(candidate, token))
+        || form_urlencoded::parse(query.as_bytes())
+            .any(|(name, value)| name == TOKEN_PARAM && same_secret(&value, token))
 }
 
 /// Drops every `name=…` pair while keeping the other pairs byte-for-byte.

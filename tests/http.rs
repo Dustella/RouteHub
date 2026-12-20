@@ -8,7 +8,7 @@ use axum::body::Bytes;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use reqwest::header::{AUTHORIZATION, LOCATION};
-use routehub::{config, server};
+use routehub::server;
 
 struct Hub {
     base: String,
@@ -26,7 +26,7 @@ impl Hub {
         }
         let config_path = dir.path().join("routehub.toml");
         std::fs::write(&config_path, toml).unwrap();
-        let app = Arc::new(server::App::new(config::load(&config_path).unwrap()).unwrap());
+        let app = Arc::new(server::App::load(config_path.clone()).unwrap());
         let base = serve(server::router(app.clone())).await;
         let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().unwrap();
         Self { base, config: config_path, app, client, _dir: dir }
@@ -353,7 +353,7 @@ proxies:
 #[tokio::test(flavor = "multi_thread")]
 async fn reloads_on_change_and_keeps_the_last_good_config() {
     let hub = Hub::start("[[route]]\npath = \"/a\"\nredirect = \"https://a.example/\"\n", &[]).await;
-    tokio::spawn(server::watch(hub.app.clone(), hub.config.clone()));
+    tokio::spawn(server::watch(hub.app.clone()));
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     std::fs::write(&hub.config, "[[route]]\npath = \"/b\"\nredirect = \"https://b.example/\"\n").unwrap();
@@ -367,4 +367,41 @@ async fn reloads_on_change_and_keeps_the_last_good_config() {
     std::fs::write(&hub.config, "[[route]]\npath = \"/c\"\nredirect = \"ftp://broken\"\n").unwrap();
     tokio::time::sleep(Duration::from_millis(2500)).await;
     assert_eq!(hub.get("/b").await.status(), StatusCode::FOUND, "a broken config must not replace a good one");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reload_endpoint_needs_the_admin_token_and_reports_errors() {
+    let first = "[admin]\ntoken = \"adm\"\n[[route]]\npath = \"/a\"\nredirect = \"https://a.example/\"\n";
+    let hub = Hub::start(first, &[]).await;
+    let reload = |token: Option<&str>| {
+        let mut request = hub.client.post(format!("{}/-/reload", hub.base));
+        if let Some(token) = token {
+            request = request.header(AUTHORIZATION, format!("Bearer {token}"));
+        }
+        async move {
+            let response = request.send().await.unwrap();
+            (response.status(), response.text().await.unwrap())
+        }
+    };
+
+    assert_eq!(hub.text("/-/health").await, (StatusCode::OK, "ok\n".to_owned()));
+    assert_eq!(hub.get("/-/reload").await.status(), StatusCode::NOT_FOUND, "reload is POST only");
+
+    let second = format!("{first}[[route]]\npath = \"/b\"\nredirect = \"https://b.example/\"\n");
+    std::fs::write(&hub.config, &second).unwrap();
+    assert_eq!(reload(None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(reload(Some("wrong")).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(hub.get("/b").await.status(), StatusCode::NOT_FOUND, "nothing reloads without a valid token");
+    assert_eq!(reload(Some("adm")).await, (StatusCode::OK, "reloaded 2 routes\n".to_owned()));
+    assert_eq!(hub.get("/b").await.status(), StatusCode::FOUND);
+
+    std::fs::write(&hub.config, format!("{second}[[route]]\npath = \"/c\"\nredirect = \"ftp://x\"\n")).unwrap();
+    let (status, body) = reload(Some("adm")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(body.contains("route /c") && body.contains("http(s) URL"), "{body}");
+    assert_eq!(hub.get("/b").await.status(), StatusCode::FOUND, "the running config stays");
+
+    let without_admin = Hub::start("[[route]]\npath = \"/a\"\nredirect = \"https://a.example/\"\n", &[]).await;
+    let response = without_admin.client.post(format!("{}/-/reload", without_admin.base)).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND, "no admin token configured, no endpoint");
 }

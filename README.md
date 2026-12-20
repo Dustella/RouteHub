@@ -5,7 +5,7 @@ A small HTTP server for short links and per-request JavaScript routes.
 - **Redirect routes** answer `301`/`302`/`303`/`307`/`308` with a fixed or templated `Location`.
 - **Script routes** run a JavaScript module in a fresh [QuickJS](https://github.com/quickjs-ng/quickjs) runtime for every request, with a time limit, a heap limit and a budget for outbound requests.
 
-Routes live in one TOML file. RouteHub reloads it, and every script it references, when they change; a configuration that fails to load is logged and the previous one keeps serving.
+Routes live in one TOML file. RouteHub checks it, and every script it references, once a second and reloads when anything changed; `POST /-/reload` reloads on demand. A configuration that fails to load is logged and the previous one keeps serving.
 
 ## Build and run
 
@@ -16,6 +16,16 @@ cargo build --release
 ```
 
 Logging follows `RUST_LOG` (default `info`). Put RouteHub behind a reverse proxy for TLS.
+
+### Docker
+
+Version tags publish `ghcr.io/dustella/routehub:<version>` (`linux/amd64`). The image runs as UID 65532 and reads `/etc/routehub/routehub.toml`:
+
+```sh
+docker run --rm -p 127.0.0.1:8080:8080 -v "$PWD/config:/etc/routehub:ro" ghcr.io/dustella/routehub:0.1.0
+```
+
+Set `listen = "0.0.0.0:8080"` in that config. Mount the config **directory**, not the file: editors and deploy tools replace files by renaming, and a single-file bind mount keeps pointing at the old file.
 
 ## Configuration
 
@@ -30,6 +40,9 @@ max_fetches = 32              # each fetch() and dns.resolve() counts once
 max_fetch_bytes = 8388608     # body of one outbound response
 max_request_bytes = 1048576   # incoming body handed to the script
 max_response_bytes = 8388608  # body the script may return
+
+[admin]
+token = { env = "ROUTEHUB_ADMIN_TOKEN" }    # enables POST /-/reload
 
 [[route]]
 path = "/gh"
@@ -54,7 +67,18 @@ limits = { timeout_ms = 20000 }             # overrides [limits] field by field
 - **Tokens**: a route with `token` needs `?token=…` or `Authorization: Bearer …`. A missing or wrong token answers `404`, the same as a route that does not exist. The `token` parameter is removed before the query reaches the script or a `keep_query` redirect.
 - **Secrets** are resolved at load time; a missing environment variable fails the load. A script only sees the secrets of its own route.
 
-`listen` and `max_concurrent_scripts` are read once at startup; changing them needs a restart.
+`listen` and `max_concurrent_scripts` are read once at startup; changing them needs a restart. Environment variables are read when the configuration loads, but the process environment itself only changes on restart.
+
+### Built-in endpoints
+
+Paths under `/-/` belong to RouteHub; routes cannot use them.
+
+| Endpoint | Answer |
+|---|---|
+| `GET /-/health` | `200 ok` |
+| `POST /-/reload` with `Authorization: Bearer <admin.token>` | `200 reloaded N routes`, or `422` with the load error while the previous configuration keeps serving |
+
+Without `[admin]`, or with a missing or wrong token, `/-/reload` answers `404`.
 
 ## Scripts
 
