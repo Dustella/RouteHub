@@ -1,0 +1,368 @@
+//! `routehub.toml`: parsing, validation and secret resolution.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context as _, bail, ensure};
+use axum::http::StatusCode;
+use serde::Deserialize;
+
+use crate::engine;
+
+const REDIRECT_STATUSES: [u16; 5] = [301, 302, 303, 307, 308];
+const MIB: usize = 1024 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfig {
+    #[serde(default = "default_listen")]
+    listen: SocketAddr,
+    #[serde(default = "default_max_concurrent_scripts")]
+    max_concurrent_scripts: usize,
+    #[serde(default)]
+    limits: RawLimits,
+    #[serde(default, rename = "route")]
+    routes: Vec<RawRoute>,
+}
+
+fn default_listen() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 8080))
+}
+
+fn default_max_concurrent_scripts() -> usize {
+    32
+}
+
+#[derive(Deserialize, Default, Clone, Copy)]
+#[serde(deny_unknown_fields)]
+struct RawLimits {
+    timeout_ms: Option<u64>,
+    memory_mb: Option<usize>,
+    max_fetches: Option<u32>,
+    max_fetch_bytes: Option<usize>,
+    max_request_bytes: Option<usize>,
+    max_response_bytes: Option<usize>,
+}
+
+impl RawLimits {
+    /// Fields set here win; unset ones come from `fallback`, then from [`Limits::default`].
+    fn resolve(self, fallback: RawLimits) -> anyhow::Result<Limits> {
+        let d = Limits::default();
+        let limits = Limits {
+            timeout: self.timeout_ms.or(fallback.timeout_ms).map_or(d.timeout, Duration::from_millis),
+            memory_bytes: self.memory_mb.or(fallback.memory_mb).map_or(d.memory_bytes, |mb| mb.saturating_mul(MIB)),
+            max_fetches: self.max_fetches.or(fallback.max_fetches).unwrap_or(d.max_fetches),
+            max_fetch_bytes: self.max_fetch_bytes.or(fallback.max_fetch_bytes).unwrap_or(d.max_fetch_bytes),
+            max_request_bytes: self.max_request_bytes.or(fallback.max_request_bytes).unwrap_or(d.max_request_bytes),
+            max_response_bytes: self.max_response_bytes.or(fallback.max_response_bytes).unwrap_or(d.max_response_bytes),
+        };
+        ensure!(!limits.timeout.is_zero(), "limits.timeout_ms must be greater than 0");
+        // QuickJS treats a memory limit of 0 as unlimited.
+        ensure!(limits.memory_bytes > 0, "limits.memory_mb must be greater than 0");
+        Ok(limits)
+    }
+}
+
+/// A secret given inline (`"value"`) or read from the environment (`{ env = "NAME" }`).
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SecretSource {
+    Value(String),
+    Env { env: String },
+}
+
+impl SecretSource {
+    fn resolve(&self) -> anyhow::Result<String> {
+        match self {
+            Self::Value(value) => Ok(value.clone()),
+            Self::Env { env } => std::env::var(env).with_context(|| format!("environment variable {env} is not set")),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRoute {
+    path: String,
+    redirect: Option<String>,
+    status: Option<u16>,
+    #[serde(default)]
+    keep_query: bool,
+    script: Option<PathBuf>,
+    #[serde(default)]
+    secrets: BTreeMap<String, SecretSource>,
+    token: Option<SecretSource>,
+    #[serde(default)]
+    allow_private_network: bool,
+    limits: Option<RawLimits>,
+}
+
+/// Per-invocation resource limits of a script route.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// Wall-clock budget for the whole invocation, host calls included.
+    pub timeout: Duration,
+    /// QuickJS heap limit.
+    pub memory_bytes: usize,
+    /// Outbound HTTP requests (`fetch` and `dns.resolve` each count once).
+    pub max_fetches: u32,
+    /// Largest response body a single outbound request may return.
+    pub max_fetch_bytes: usize,
+    /// Largest incoming request body handed to the script.
+    pub max_request_bytes: usize,
+    /// Largest response body the script may return.
+    pub max_response_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(10),
+            memory_bytes: 32 * MIB,
+            max_fetches: 32,
+            max_fetch_bytes: 8 * MIB,
+            max_request_bytes: MIB,
+            max_response_bytes: 8 * MIB,
+        }
+    }
+}
+
+pub struct Config {
+    pub listen: SocketAddr,
+    pub max_concurrent_scripts: usize,
+    pub routes: Routes,
+    /// The config file and every script: a change to any of them triggers a reload.
+    pub watched: Vec<PathBuf>,
+}
+
+pub struct Route {
+    pub path: String,
+    /// When set, requests must carry it as `?token=` or `Authorization: Bearer`.
+    pub token: Option<String>,
+    pub action: Action,
+}
+
+pub enum Action {
+    Redirect { target: String, status: StatusCode, keep_query: bool },
+    Script(Arc<Script>),
+}
+
+pub struct Script {
+    /// Path of the script file as written in the config, used in logs and stack traces.
+    pub name: String,
+    pub source: String,
+    /// `ctx.secrets`, serialized once at load time.
+    pub secrets_json: String,
+    pub limits: Limits,
+    pub allow_private_network: bool,
+}
+
+/// Exact paths win over `/*` prefixes; among prefixes the longest wins.
+pub struct Routes {
+    exact: HashMap<String, Route>,
+    /// `(prefix without the trailing '*', route)`, longest prefix first.
+    prefixes: Vec<(String, Route)>,
+}
+
+impl Routes {
+    /// The matching route and the part of `path` after a `/*` prefix (empty for exact matches).
+    pub fn find<'p>(&self, path: &'p str) -> Option<(&Route, &'p str)> {
+        if let Some(route) = self.exact.get(path) {
+            return Some((route, ""));
+        }
+        self.prefixes.iter().find_map(|(prefix, route)| path.strip_prefix(prefix.as_str()).map(|rest| (route, rest)))
+    }
+
+    pub fn len(&self) -> usize {
+        self.exact.len() + self.prefixes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+pub fn load(path: &Path) -> anyhow::Result<Config> {
+    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let raw: RawConfig = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    ensure!(raw.max_concurrent_scripts > 0, "max_concurrent_scripts must be at least 1");
+    let base = path.parent().unwrap_or(Path::new("."));
+
+    let mut watched = vec![path.to_path_buf()];
+    let mut exact = HashMap::new();
+    let mut prefixes: Vec<(String, Route)> = Vec::new();
+    for raw_route in raw.routes {
+        let path = raw_route.path.clone();
+        let route = build_route(raw_route, base, raw.limits, &mut watched).with_context(|| format!("route {path}"))?;
+        let duplicate = match path.strip_suffix('*') {
+            Some(prefix) => {
+                let taken = prefixes.iter().any(|(p, _)| p == prefix);
+                prefixes.push((prefix.to_owned(), route));
+                taken
+            }
+            None => exact.insert(path.clone(), route).is_some(),
+        };
+        ensure!(!duplicate, "route {path} is defined twice");
+    }
+    prefixes.sort_by_key(|(prefix, _)| std::cmp::Reverse(prefix.len()));
+
+    Ok(Config {
+        listen: raw.listen,
+        max_concurrent_scripts: raw.max_concurrent_scripts,
+        routes: Routes { exact, prefixes },
+        watched,
+    })
+}
+
+fn build_route(
+    raw: RawRoute,
+    base: &Path,
+    default_limits: RawLimits,
+    watched: &mut Vec<PathBuf>,
+) -> anyhow::Result<Route> {
+    ensure!(raw.path.starts_with('/'), "path must start with '/'");
+    if let Some(star) = raw.path.find('*') {
+        ensure!(star == raw.path.len() - 1 && raw.path.ends_with("/*"), "'*' is only allowed as a trailing '/*'");
+    }
+    let token = raw.token.as_ref().map(SecretSource::resolve).transpose().context("token")?;
+    if let Some(token) = &token {
+        ensure!(!token.is_empty(), "token must not be empty");
+    }
+
+    let action = match (raw.redirect, raw.script) {
+        (Some(target), None) => {
+            ensure!(
+                target.starts_with("https://") || target.starts_with("http://") || target.starts_with('/'),
+                "redirect must be an http(s) URL or start with '/'"
+            );
+            ensure!(raw.secrets.is_empty(), "secrets are only allowed on script routes");
+            ensure!(raw.limits.is_none(), "limits are only allowed on script routes");
+            ensure!(!raw.allow_private_network, "allow_private_network is only allowed on script routes");
+            let code = raw.status.unwrap_or(302);
+            ensure!(REDIRECT_STATUSES.contains(&code), "status must be one of {REDIRECT_STATUSES:?}");
+            let status = StatusCode::from_u16(code)?;
+            Action::Redirect { target, status, keep_query: raw.keep_query }
+        }
+        (None, Some(script)) => {
+            ensure!(raw.status.is_none(), "status is only allowed on redirect routes");
+            ensure!(!raw.keep_query, "keep_query is only allowed on redirect routes");
+            let file = base.join(&script);
+            let source = fs::read_to_string(&file).with_context(|| format!("reading script {}", file.display()))?;
+            let name = script.to_string_lossy().replace('\\', "/");
+            engine::check_syntax(&name, &source).map_err(|e| anyhow::anyhow!("{e}"))?;
+            watched.push(file);
+            let secrets = raw
+                .secrets
+                .iter()
+                .map(|(name, source)| Ok((name.as_str(), source.resolve().with_context(|| format!("secret {name}"))?)))
+                .collect::<anyhow::Result<BTreeMap<_, _>>>()?;
+            Action::Script(Arc::new(Script {
+                name,
+                source,
+                secrets_json: serde_json::to_string(&secrets)?,
+                limits: raw.limits.unwrap_or_default().resolve(default_limits)?,
+                allow_private_network: raw.allow_private_network,
+            }))
+        }
+        (Some(_), Some(_)) => bail!("set either redirect or script, not both"),
+        (None, None) => bail!("set redirect or script"),
+    };
+    Ok(Route { path: raw.path, token, action })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load_str(toml: &str) -> anyhow::Result<Config> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("ok.js"), "export default () => 'ok';")?;
+        fs::write(dir.path().join("broken.js"), "export default () => {")?;
+        let path = dir.path().join("routehub.toml");
+        fs::write(&path, toml)?;
+        load(&path)
+    }
+
+    fn error(toml: &str) -> String {
+        format!("{:#}", load_str(toml).err().expect("config should be rejected"))
+    }
+
+    #[test]
+    fn exact_routes_win_over_prefixes_and_longest_prefix_wins() {
+        let config = load_str(
+            r#"
+            [[route]]
+            path = "/a/*"
+            redirect = "https://short.example/{rest}"
+            [[route]]
+            path = "/a/b/*"
+            redirect = "https://long.example/{rest}"
+            [[route]]
+            path = "/a/b/c"
+            redirect = "https://exact.example"
+            "#,
+        )
+        .unwrap();
+        let target = |path| match config.routes.find(path) {
+            Some((Route { action: Action::Redirect { target, .. }, .. }, rest)) => Some((target.as_str(), rest)),
+            _ => None,
+        };
+        assert_eq!(target("/a/b/c"), Some(("https://exact.example", "")));
+        assert_eq!(target("/a/b/c/d"), Some(("https://long.example/{rest}", "c/d")));
+        assert_eq!(target("/a/x"), Some(("https://short.example/{rest}", "x")));
+        assert_eq!(target("/a"), None);
+    }
+
+    #[test]
+    fn rejects_invalid_routes() {
+        let cases = [
+            ("[[route]]\npath = \"x\"\nredirect = \"/y\"", "must start with '/'"),
+            ("[[route]]\npath = \"/a*b\"\nredirect = \"/y\"", "trailing '/*'"),
+            ("[[route]]\npath = \"/a\"\nredirect = \"/y\"\nscript = \"ok.js\"", "not both"),
+            ("[[route]]\npath = \"/a\"\nredirect = \"/y\"\nstatus = 200", "status must be one of"),
+            ("[[route]]\npath = \"/a\"\nredirect = \"ftp://y\"", "http(s) URL"),
+            ("[[route]]\npath = \"/a\"\nscript = \"ok.js\"\nstatus = 302", "only allowed on redirect"),
+            (
+                "[[route]]\npath = \"/a\"\nredirect = \"/y\"\n[[route]]\npath = \"/a\"\nredirect = \"/z\"",
+                "defined twice",
+            ),
+            ("[[route]]\npath = \"/a\"\nscript = \"broken.js\"", "broken.js"),
+            ("[[route]]\npath = \"/a\"\nscript = \"missing.js\"", "reading script"),
+            (
+                "[[route]]\npath = \"/a\"\nscript = \"ok.js\"\nsecrets = { S = { env = \"ROUTEHUB_TEST_UNSET_VAR\" } }",
+                "ROUTEHUB_TEST_UNSET_VAR is not set",
+            ),
+            ("[[route]]\npath = \"/a\"\nscript = \"ok.js\"\nlimits = { memory_mb = 0 }", "memory_mb"),
+        ];
+        for (toml, expected) in cases {
+            let message = error(toml);
+            assert!(message.contains(expected), "{toml:?}: {message:?} lacks {expected:?}");
+        }
+    }
+
+    #[test]
+    fn route_limits_override_global_limits_field_by_field() {
+        let config = load_str(
+            r#"
+            [limits]
+            timeout_ms = 500
+            memory_mb = 4
+            [[route]]
+            path = "/s"
+            script = "ok.js"
+            limits = { timeout_ms = 900 }
+            "#,
+        )
+        .unwrap();
+        let Some((Route { action: Action::Script(script), .. }, _)) = config.routes.find("/s") else {
+            panic!("script route missing");
+        };
+        assert_eq!(script.limits.timeout, Duration::from_millis(900));
+        assert_eq!(script.limits.memory_bytes, 4 * MIB);
+        assert_eq!(script.limits.max_fetches, Limits::default().max_fetches);
+    }
+}
