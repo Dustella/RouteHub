@@ -1,4 +1,6 @@
-//! RouteHub: short-link redirects and sandboxed per-request JavaScript routes.
+//! RouteHub serves short links, file-backed pastes and sandboxed JavaScript routes.
+
+mod auth;
 
 pub mod config;
 mod dns;

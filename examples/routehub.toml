@@ -39,3 +39,19 @@ script = "scripts/sub-resolver.js"
 token = { env = "ROUTEHUB_SUB_TOKEN" }
 secrets = { SUBSCRIPTION_URL = { env = "SAILING_SUBSCRIPTION_URL" } }
 limits = { timeout_ms = 20000 }
+
+# Uncomment to publish one private file. Set CONFIG_PASSWORD_HASH to the output of
+# `caddy hash-password --algorithm argon2id` and mount the paste directory read-only.
+# [auth.personal]
+# type = "basic"
+# realm = "files.example.org"
+# username = { env = "CONFIG_USERNAME" }
+# password_hash = { env = "CONFIG_PASSWORD_HASH" }
+#
+# [[route]]
+# host = "files.example.org"
+# path = "/app/config.yaml"
+# paste = "pastes/app.yaml"
+# title = "App configuration"
+# language = "yaml"
+# auth = "personal"

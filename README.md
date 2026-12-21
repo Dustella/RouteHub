@@ -1,6 +1,9 @@
 # RouteHub
 
-A small HTTP server for short links and per-request JavaScript routes.
+A small HTTP server for short links, file-backed pastes and per-request JavaScript routes.
+
+- **Paste routes** return the original file bytes on `GET` and the same headers on `HEAD`.
+- **Host routing** keeps multiple domains on one listener separate. All route types support HTTP Basic authentication and access tokens.
 
 - **Redirect routes** answer `301`/`302`/`303`/`307`/`308` with a fixed or templated `Location`.
 - **Script routes** run a JavaScript module in a fresh [QuickJS](https://github.com/quickjs-ng/quickjs) runtime for every request, with a time limit, a heap limit and a budget for outbound requests.
@@ -22,7 +25,7 @@ Logging follows `RUST_LOG` (default `info`). Put RouteHub behind a reverse proxy
 Version tags publish `ghcr.io/dustella/routehub:<version>` (`linux/amd64`). The image runs as UID 65532 and reads `/etc/routehub/routehub.toml`:
 
 ```sh
-docker run --rm -p 127.0.0.1:8080:8080 -v "$PWD/config:/etc/routehub:ro" ghcr.io/dustella/routehub:0.1.0
+docker run --rm -p 127.0.0.1:8080:8080 -v "$PWD/config:/etc/routehub:ro" ghcr.io/dustella/routehub:0.2.0
 ```
 
 Set `listen = "0.0.0.0:8080"` in that config. Mount the config **directory**, not the file: editors and deploy tools replace files by renaming, and a single-file bind mount keeps pointing at the old file.
@@ -68,6 +71,40 @@ limits = { timeout_ms = 20000 }             # overrides [limits] field by field
 - **Secrets** are resolved at load time; a missing environment variable fails the load. A script only sees the secrets of its own route.
 
 `listen` and `max_concurrent_scripts` are read once at startup; changing them needs a restart. Environment variables are read when the configuration loads, but the process environment itself only changes on restart.
+
+### Hosts, pastes and authentication
+
+```toml
+[auth.personal]
+type = "basic"
+realm = "files.example.org"
+username = { env = "CONFIG_USERNAME" }
+password_hash = { env = "CONFIG_PASSWORD_HASH" }
+
+[[route]]
+host = "files.example.org"
+path = "/app/config.yaml"
+paste = "pastes/app.yaml"
+auth = "personal"
+title = "App configuration"
+language = "yaml"
+
+[[route]]
+host = "links.example.org"
+path = "/app/config.yaml"
+redirect = "https://example.org/setup"
+```
+
+A named host has its own exact and prefix routes. RouteHub matches DNS names case-insensitively and ignores a trailing dot and the incoming port. Configure the reverse proxy to preserve `Host`. A path missing on a named host returns `404`. Routes without `host` serve all remaining hosts, so existing single-site configurations work unchanged. Assign all routes a host to reject unknown hosts. The built-in `/-/` endpoints are global, so block public access to `/-/reload` at the proxy.
+
+`paste` names a regular file relative to the TOML file or an absolute path in the container. Expose each file at an exact URL. RouteHub opens the file at config load to check access and again on each authorized `GET` or `HEAD`. Replace files atomically in a trusted directory mounted read-only. Updates take effect on the next request without a reload. A missing file returns `404` at request time. Directories and final symlinks are rejected. There is no listing or upload endpoint.
+
+The response is `text/plain; charset=utf-8` with `nosniff` and `Cache-Control: private, no-store`. Line endings and all other bytes are preserved, even for browsers requesting HTML. Optional `title` and `language` metadata do not change the response.
+
+Reference an `[auth.name]` policy with `auth = "name"` on any route. Use one authentication method per route. A route without `auth` or `token` is public.
+
+- `type = "basic"` requires a realm, username and Argon2id v19 PHC `password_hash`. Generate it interactively with `caddy hash-password --algorithm argon2id` and preserve the literal `$` characters. Use HTTPS. Missing or incorrect credentials return `401` with a `WWW-Authenticate` challenge. Scripts do not receive the Basic credential. Two password checks may run concurrently. Excess requests receive `503`.
+- `type = "token"` with `token = { env = "READ_TOKEN" }` shares the existing bearer/query-token behavior across routes, including `404` on failure. Inline route `token` is still supported.
 
 ### Built-in endpoints
 

@@ -1,4 +1,4 @@
-//! HTTP front end: route lookup, token checks, redirects, script dispatch and hot reload.
+//! Route lookup, authentication, HTTP responses and hot reload.
 
 use std::borrow::Cow;
 use std::fs;
@@ -11,15 +11,21 @@ use arc_swap::ArcSwap;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::header::{AUTHORIZATION, CONNECTION, CONTENT_LENGTH, LOCATION, TRANSFER_ENCODING};
+use axum::http::header::{
+    ALLOW, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, TRANSFER_ENCODING,
+    WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS,
+};
+use axum::http::uri::Authority;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
+use tokio_util::io::ReaderStream;
 use tracing::{error, info, warn};
 
+use crate::auth::Auth;
 use crate::config::{self, Action, Config, Script};
 use crate::engine;
 use crate::net::Net;
@@ -126,21 +132,49 @@ async fn handle(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<Sock
     response
 }
 
-async fn dispatch(app: &Arc<App>, config: &Config, peer: SocketAddr, request: Request) -> Response {
+async fn dispatch(app: &Arc<App>, config: &Config, peer: SocketAddr, mut request: Request) -> Response {
     let uri = request.uri().clone();
     if let Some(endpoint) = uri.path().strip_prefix(config::RESERVED_PREFIX) {
         return admin(app, config, endpoint, request.method(), request.headers()).await;
     }
-    let Some((route, rest)) = config.routes.find(uri.path()) else {
+    let authority;
+    let host = if let Some(host) = uri.host() {
+        host
+    } else if let Some(value) = request.headers().get(HOST) {
+        let Ok(parsed) = Authority::try_from(value.as_bytes()) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        if parsed.as_str().contains('@') {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        authority = parsed;
+        authority.host()
+    } else {
+        ""
+    };
+    let Some((route, rest)) = config.routes.find(host, uri.path()) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let raw_query = uri.query().unwrap_or("");
-    let query = match &route.token {
-        // A wrong token looks exactly like a missing route.
-        Some(token) if !authorized(request.headers(), raw_query, token) => {
-            return StatusCode::NOT_FOUND.into_response();
+    let query = match &route.auth {
+        Some(Auth::Token(token)) => {
+            if !authorized(request.headers(), raw_query, token) {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            strip_param(raw_query, TOKEN_PARAM)
         }
-        Some(_) => strip_param(raw_query, TOKEN_PARAM),
+        Some(Auth::Basic(policy)) => {
+            match policy.accepts(request.headers()).await {
+                Ok(true) => {
+                    request.headers_mut().remove(AUTHORIZATION);
+                }
+                Ok(false) => {
+                    return (StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, policy.challenge.clone())]).into_response();
+                }
+                Err(status) => return status.into_response(),
+            }
+            Cow::Borrowed(raw_query)
+        }
         None => Cow::Borrowed(raw_query),
     };
     match &route.action {
@@ -148,7 +182,36 @@ async fn dispatch(app: &Arc<App>, config: &Config, peer: SocketAddr, request: Re
             redirect(target, *status, rest, keep_query.then_some(query.as_ref()))
         }
         Action::Script(script) => run_script(app, script.clone(), request, peer, rest.to_owned(), &query).await,
+        Action::Paste { file, .. } => serve_paste(file, request.method()).await,
     }
+}
+
+async fn serve_paste(file: &Path, method: &Method) -> Response {
+    if method != Method::GET && method != Method::HEAD {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(ALLOW, "GET, HEAD")]).into_response();
+    }
+    let file = file.to_owned();
+    let (file, len) = match tokio::task::spawn_blocking(move || config::open_paste(&file)).await {
+        Ok(Ok(opened)) => opened,
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => return StatusCode::NOT_FOUND.into_response(),
+        Ok(Err(e)) => {
+            warn!("cannot open paste: {e}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let body = if method == Method::HEAD {
+        Body::empty()
+    } else {
+        Body::from_stream(ReaderStream::new(tokio::fs::File::from_std(file)))
+    };
+    Response::builder()
+        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(CONTENT_LENGTH, len)
+        .header(X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(CACHE_CONTROL, "private, no-store")
+        .body(body)
+        .expect("static headers and a numeric length")
 }
 
 /// `GET /-/health` always answers; `POST /-/reload` needs `Authorization: Bearer <admin.token>`

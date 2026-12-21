@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
-/// Short links and sandboxed per-request JavaScript routes.
+/// Host-based short links, file-backed pastes and sandboxed JavaScript routes.
 #[derive(Parser)]
 #[command(version, about)]
 struct Args {

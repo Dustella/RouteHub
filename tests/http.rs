@@ -91,6 +91,134 @@ async fn redirects_and_token_protection() {
     assert_eq!(hub.get("/missing").await.status(), StatusCode::NOT_FOUND);
 }
 
+#[tokio::test]
+async fn named_hosts_are_isolated_and_pastes_follow_file_replacement() {
+    let original = "# 配置\r\nkey: 'value'\r\n\r\n";
+    let hub = Hub::start(
+        r#"
+        [[route]]
+        path = "/default"
+        redirect = "/outside"
+        [[route]]
+        host = "Files.Example"
+        path = "/app/config.yaml"
+        paste = "raw.txt"
+        title = "Example"
+        language = "yaml"
+        [[route]]
+        host = "links.example"
+        path = "/app/config.yaml"
+        redirect = "/elsewhere"
+        "#,
+        &[("raw.txt", original), ("backup.txt", "private")],
+    )
+    .await;
+    let url = format!("{}/app/config.yaml", hub.base);
+    let host = "FILES.example.:443";
+    let get = || hub.client.get(&url).header("host", host).header("accept", "text/html");
+    let response = get().send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "text/plain; charset=utf-8");
+    assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(response.headers()["cache-control"], "private, no-store");
+    assert_eq!(response.bytes().await.unwrap().as_ref(), original.as_bytes());
+    let head = hub.client.head(&url).header("host", host).send().await.unwrap();
+    assert_eq!(head.headers()["content-length"], original.len().to_string());
+    assert!(head.bytes().await.unwrap().is_empty());
+    let put = hub.client.put(&url).header("host", host).body("change").send().await.unwrap();
+    assert_eq!(put.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(put.headers()["allow"], "GET, HEAD");
+    assert_eq!(
+        hub.client.get(&url).header("host", "links.example").send().await.unwrap().headers()[LOCATION],
+        "/elsewhere"
+    );
+    assert_eq!(hub.get("/app/config.yaml").await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(hub.get("/default").await.status(), StatusCode::FOUND);
+    for path in ["/default", "/", "/backup.txt", "/app/config.yaml/more"] {
+        let response = hub.client.get(format!("{}{path}", hub.base)).header("host", host).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    let path = hub.config.with_file_name("raw.txt");
+    let next = path.with_extension("next");
+    std::fs::write(&next, b"updated without a trailing newline").unwrap();
+    std::fs::rename(next, &path).unwrap();
+    assert_eq!(get().send().await.unwrap().text().await.unwrap(), "updated without a trailing newline");
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(get().send().await.unwrap().status(), StatusCode::NOT_FOUND);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("backup.txt", &path).unwrap();
+        assert_eq!(get().send().await.unwrap().status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+}
+
+#[tokio::test]
+async fn basic_auth_challenges_before_serving_and_keeps_credentials_out_of_scripts() {
+    use argon2::password_hash::{PasswordHasher, SaltString};
+    use argon2::{Algorithm, Argon2, Params, Version};
+    let salt = SaltString::encode_b64(b"test-only-salt").unwrap();
+    let hasher = Argon2::new(Algorithm::Argon2id, Version::V0x13, Params::new(64, 1, 1, None).unwrap());
+    let hash = hasher.hash_password(b"pass:word", &salt).unwrap();
+    let toml = format!(
+        r#"
+        [auth.personal]
+        type = "basic"
+        realm = "files.example"
+        username = "reader"
+        password_hash = "{hash}"
+        [auth.links]
+        type = "token"
+        token = "link-key"
+        [[route]]
+        path = "/list"
+        paste = "list.txt"
+        auth = "personal"
+        [[route]]
+        path = "/script"
+        script = "s.js"
+        auth = "personal"
+        [[route]]
+        path = "/go"
+        redirect = "/example"
+        keep_query = true
+        auth = "links"
+    "#
+    );
+    let hub = Hub::start(
+        &toml,
+        &[("list.txt", "protected"), ("s.js", "export default req => req.headers.get('authorization') ?? 'removed';")],
+    )
+    .await;
+    let get = |path: &str| hub.client.get(format!("{}{path}", hub.base));
+    for request in [
+        get("/list"),
+        get("/list").header(AUTHORIZATION, "Basic !!!"),
+        get("/list").basic_auth("reader", Some("wrong")),
+        get("/list").basic_auth("other", Some("pass:word")),
+        get("/list?token=link-key"),
+        get("/script").bearer_auth("link-key"),
+        hub.client.head(format!("{}/list", hub.base)),
+    ] {
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.headers()["www-authenticate"], "Basic realm=\"files.example\", charset=\"UTF-8\"");
+        assert!(response.bytes().await.unwrap().is_empty());
+    }
+    let read = |path: &str| get(path).basic_auth("reader", Some("pass:word"));
+    assert_eq!(read("/list").send().await.unwrap().text().await.unwrap(), "protected");
+    assert_eq!(read("/script").send().await.unwrap().text().await.unwrap(), "removed");
+    assert_eq!(read("/go").send().await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(hub.get("/go?token=link-key&x=1").await.headers()[LOCATION], "/example?x=1");
+    std::fs::write(&hub.config, toml.replace(&hash.to_string(), "bad-hash")).unwrap();
+    assert!(hub.app.reload().is_err());
+    assert_eq!(hub.get("/list").await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(read("/list").send().await.unwrap().text().await.unwrap(), "protected");
+    std::fs::write(&hub.config, toml.replace("reader", "new-reader")).unwrap();
+    hub.app.reload().unwrap();
+    assert_eq!(read("/list").send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(get("/list").basic_auth("new-reader", Some("pass:word")).send().await.unwrap().status(), StatusCode::OK);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn script_receives_request_and_its_secrets() {
     let hub = Hub::start(
