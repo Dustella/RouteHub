@@ -6,4 +6,6 @@ pub mod config;
 mod dns;
 pub mod engine;
 pub mod net;
+mod pastes;
 pub mod server;
+mod store;

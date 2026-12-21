@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>文本库 · RouteHub</title>
+  <link rel="stylesheet" href="/-/assets/app.css">
+  <script defer src="/-/assets/app.js"></script>
+</head>
+<body>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+    <symbol id="shield" viewBox="0 0 24 24"><path d="M12 22c5-2 8-5 8-10V5l-8-3-8 3v7c0 5 3 8 8 10Z"/><path d="m9 12 2 2 4-4"/></symbol>
+    <symbol id="key" viewBox="0 0 24 24"><path d="M14 12a5.5 5.5 0 1 0-2-2l-9 9v3h4v-3h3v-3Z"/><path d="M17 6v.1"/></symbol>
+    <symbol id="search-icon" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></symbol>
+    <symbol id="sort" viewBox="0 0 24 24"><path d="M4 6h11M4 11h8M4 16h5M18 9v11m-3-3 3 3 3-3"/></symbol>
+    <symbol id="refresh-icon" viewBox="0 0 24 24"><path d="M20 10A8 8 0 0 0 6 6L4 9m0-5v5h5m-5 5a8 8 0 0 0 14 4l2-3m0 5v-5h-5"/></symbol>
+    <symbol id="drive" viewBox="0 0 24 24"><rect x="2" y="12" width="20" height="8" rx="2"/><path d="m2 14 3-9a2 2 0 0 1 2-1h10a2 2 0 0 1 2 1l3 9M6 16h.1m3.9 0h.1"/></symbol>
+    <symbol id="file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Zm0 0v6h6M8 12h8m-8 4h6"/></symbol>
+    <symbol id="config" viewBox="0 0 24 24"><path d="M3 6h4m4 0h10M3 12h10m4 0h4M3 18h4m4 0h10"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="9" cy="18" r="2"/></symbol>
+    <symbol id="list" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3 6h.5M3 12h.5M3 18h.5"/></symbol>
+    <symbol id="braces" viewBox="0 0 24 24"><path d="M9 3H8a3 3 0 0 0-3 3v3a3 3 0 0 1-3 3 3 3 0 0 1 3 3v3a3 3 0 0 0 3 3h1m6 0h1a3 3 0 0 0 3-3v-3a3 3 0 0 1 3-3 3 3 0 0 1-3-3V6a3 3 0 0 0-3-3h-1"/></symbol>
+    <symbol id="code" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></symbol>
+    <symbol id="terminal" viewBox="0 0 24 24"><path d="m4 5 7 7-7 7m9 0h7"/></symbol>
+    <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-2 2m3 6a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l2-2"/></symbol>
+    <symbol id="pencil" viewBox="0 0 24 24"><path d="m15 5 4 4M3 21l5-1L21 7a2 2 0 0 0 0-3l-1-1a2 2 0 0 0-3 0L4 16Z"/></symbol>
+    <symbol id="trash" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3m4 0-1 14a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1L5 6m5 4v7m4-7v7"/></symbol>
+    <symbol id="external" viewBox="0 0 24 24"><path d="M10 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5M13 3h8v8m0-8L10 14"/></symbol>
+    <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></symbol>
+    <symbol id="wrap" viewBox="0 0 24 24"><path d="M3 6h18M3 12h14a3 3 0 1 1 0 6h-4m3-3-3 3 3 3M3 18h5"/></symbol>
+    <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2.5"/><path d="M15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2"/></symbol>
+    <symbol id="left" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></symbol>
+    <symbol id="right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+  </svg>
+  <header class="masthead">
+    <div class="frame bar">
+      <a class="brand" href="/-/pastes" aria-label="RouteHub 文本库">
+        <svg width="34" height="34" viewBox="0 0 36 36" aria-hidden="true">
+          <rect width="36" height="36" rx="10" fill="currentColor"/>
+          <g stroke="white" stroke-width="2.6" stroke-linecap="round" fill="none">
+            <path d="M10 24V13m0 11c0-7 16-5 16-12"/><circle cx="10" cy="10" r="2.6"/><circle cx="26" cy="10" r="2.6"/>
+          </g>
+          <circle cx="10" cy="26" r="3.3" fill="white"/><path d="m21 24 3 3 5-6" stroke="#8ff7dd" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+        </svg>
+        <span>RouteHub</span>
+      </a>
+      <span class="product">Paste</span>
+      <div class="spacer"></div>
+      <span id="private"><svg class="icon" aria-hidden="true"><use href="#shield"/></svg>私密空间</span>
+      <button id="forget" class="quiet" hidden><svg class="icon" aria-hidden="true"><use href="#key"/></svg>忘记令牌</button>
+      <button id="new" class="primary" disabled><svg class="icon" aria-hidden="true"><use href="#plus"/></svg>新建文本</button>
+    </div>
+  </header>
+  <main class="frame workspace">
+    <aside id="library" aria-labelledby="library-title">
+      <div class="library-head">
+        <div class="row">
+          <h1 id="library-title">文本库</h1><span id="count">–</span>
+          <div class="spacer"></div>
+          <label class="sorting"><svg class="icon" aria-hidden="true"><use href="#sort"/></svg>
+            <select id="sort-by" aria-label="排序方式">
+              <option value="updated">最近更新</option><option value="title">标题排序</option><option value="bytes">文件大小</option>
+            </select>
+          </label>
+        </div>
+        <label class="search"><svg class="icon" aria-hidden="true"><use href="#search-icon"/></svg>
+          <input type="search" id="search" aria-label="搜索标题、路径或语言" placeholder="搜索标题、路径或语言" autocomplete="off" spellcheck="false" aria-keyshortcuts="/">
+          <kbd>/</kbd>
+        </label>
+      </div>
+      <nav id="items" aria-label="文本列表"></nav>
+      <div class="message" id="list-state" role="status">正在加载文本库…</div>
+      <div class="library-foot row">
+        <svg class="icon" aria-hidden="true"><use href="#drive"/></svg><span id="total"></span>
+        <div class="spacer"></div>
+        <button id="refresh" class="quiet" title="刷新文本库" aria-label="刷新文本库"><svg class="icon" aria-hidden="true"><use href="#refresh-icon"/></svg></button>
+      </div>
+    </aside>
+    <section id="detail" aria-label="文本预览">
+      <a class="back quiet" id="back" href="/-/pastes"><svg class="icon" aria-hidden="true"><use href="#left"/></svg>文本库</a>
+      <div class="message" id="state">
+        <svg class="icon" aria-hidden="true"><use href="#file"/></svg>
+        <h2 role="status" id="state-title">正在加载…</h2>
+        <button id="retry" class="secondary" hidden>重新加载</button>
+      </div>
+      <article id="preview" hidden>
+        <div class="details">
+          <div class="heading row">
+            <h2 id="title" tabindex="-1" dir="auto"></h2>
+            <span id="managed" title="由服务器配置管理，仅可编辑正文">托管</span>
+            <div class="spacer"></div>
+            <div class="actions row">
+              <button id="copy-link" class="secondary" title="复制原文链接" aria-label="复制原文链接"><svg class="icon" aria-hidden="true"><use href="#link"/></svg><span>复制链接</span></button>
+              <button id="edit" class="secondary"><svg class="icon" aria-hidden="true"><use href="#pencil"/></svg>编辑</button>
+              <button id="delete" class="secondary danger" title="删除文本" aria-label="删除文本"><svg class="icon" aria-hidden="true"><use href="#trash"/></svg></button>
+            </div>
+          </div>
+          <div class="metadata row">
+            <code id="path"></code><span id="size"></span>
+            <span class="row"><svg class="icon" aria-hidden="true"><use href="#clock"/></svg><time id="modified"></time></span>
+          </div>
+        </div>
+        <div class="viewer">
+          <div class="toolbar row">
+            <span id="language"></span><span id="lines"></span>
+            <div class="spacer"></div>
+            <a id="raw" target="_blank" rel="noopener noreferrer" title="在新标签页打开原文" aria-label="打开原文"><svg class="icon" aria-hidden="true"><use href="#external"/></svg><span>原文</span></a>
+            <a id="download-file" download title="下载文本" aria-label="下载文本"><svg class="icon" aria-hidden="true"><use href="#download"/></svg></a>
+            <button id="toggle-wrap" title="自动换行" aria-label="自动换行" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#wrap"/></svg></button>
+            <button id="copy-code" title="复制完整内容" aria-label="复制完整内容"><svg class="icon" aria-hidden="true"><use href="#copy"/></svg><span>复制</span></button>
+          </div>
+          <pre id="source" aria-label="文本内容" tabindex="0"><code id="content"></code></pre>
+          <div id="pages" class="row" hidden>
+            <span id="page-info" role="status"></span><div class="spacer"></div>
+            <button id="prev-page" aria-label="上一页"><svg class="icon" aria-hidden="true"><use href="#left"/></svg></button>
+            <button id="next-page" aria-label="下一页"><svg class="icon" aria-hidden="true"><use href="#right"/></svg></button>
+          </div>
+        </div>
+      </article>
+    </section>
+  </main>
+  <template id="item">
+    <a class="item">
+      <span class="badge"><svg class="icon" aria-hidden="true"><use/></svg></span>
+      <span class="summary"><strong dir="auto"></strong><code></code></span>
+      <time></time>
+    </a>
+  </template>
+  <dialog id="editor" aria-labelledby="editor-title">
+    <form id="draft" autocomplete="off">
+      <div class="row"><h2 id="editor-title"></h2><div class="spacer"></div>
+        <button type="button" class="quiet" id="close-editor" aria-label="关闭编辑器"><svg class="icon" aria-hidden="true"><use href="#close"/></svg></button>
+      </div>
+      <div class="fields">
+        <label>标题<input id="draft-title" placeholder="默认使用文件名"></label>
+        <label>语言<input id="draft-language" placeholder="自动识别" list="languages" spellcheck="false" maxlength="32" pattern="[A-Za-z0-9+#._\-]+" title="可使用英文字母、数字和 + # . _ -"></label>
+        <datalist id="languages"></datalist>
+      </div>
+      <label id="new-path">路径<span class="path-field"><span>/p/</span><input id="slug" required spellcheck="false" maxlength="81" pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,63}(\.[A-Za-z0-9][A-Za-z0-9_\-]{0,15})?" title="以字母或数字开头，名称可含下划线和短横线，最多 64 位，可带一个最长 16 位的扩展名" placeholder="example.yaml"></span></label>
+      <p id="fixed-path"></p>
+      <label class="body-field">正文<textarea id="draft-content" required wrap="off" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="在此输入或粘贴文本…" aria-keyshortcuts="Control+S Meta+S"></textarea></label>
+      <p class="error" id="edit-error" role="alert" hidden></p>
+      <div class="row dialog-actions"><span id="bytes"></span><div class="spacer"></div>
+        <button type="button" class="secondary" id="cancel-edit">取消</button><button class="primary" id="save">保存</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="confirm" aria-labelledby="confirm-title" aria-describedby="description">
+    <form id="authorize" autocomplete="off">
+      <h2 id="confirm-title"></h2><p id="description"></p>
+      <label id="credential">写入令牌<input type="password" id="token" placeholder="输入写入令牌" required autocomplete="off" spellcheck="false" autocapitalize="off"><small>仅在当前页面内存中保留，可随时忘记。</small></label>
+      <p class="error" id="auth-error" role="alert" hidden></p>
+      <div class="row dialog-actions"><div class="spacer"></div><button type="button" class="secondary" id="cancel">取消</button><button class="primary" id="accept"></button></div>
+    </form>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+  <noscript>请启用 JavaScript 以使用文本库。</noscript>
+</body>
+</html>

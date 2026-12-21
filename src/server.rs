@@ -134,9 +134,6 @@ async fn handle(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<Sock
 
 async fn dispatch(app: &Arc<App>, config: &Config, peer: SocketAddr, mut request: Request) -> Response {
     let uri = request.uri().clone();
-    if let Some(endpoint) = uri.path().strip_prefix(config::RESERVED_PREFIX) {
-        return admin(app, config, endpoint, request.method(), request.headers()).await;
-    }
     let authority;
     let host = if let Some(host) = uri.host() {
         host
@@ -152,6 +149,14 @@ async fn dispatch(app: &Arc<App>, config: &Config, peer: SocketAddr, mut request
     } else {
         ""
     };
+    if let Some(site) = &config.pastes
+        && site.handles(host, uri.path())
+    {
+        return site.respond(request).await;
+    }
+    if let Some(endpoint) = uri.path().strip_prefix(config::RESERVED_PREFIX) {
+        return admin(app, config, endpoint, request.method(), request.headers()).await;
+    }
     let Some((route, rest)) = config.routes.find(host, uri.path()) else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -243,11 +248,11 @@ async fn admin(app: &Arc<App>, config: &Config, endpoint: &str, method: &Method,
     }
 }
 
-fn bearer(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers.get(AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")
 }
 
-fn same_secret(candidate: &str, secret: &str) -> bool {
+pub(crate) fn same_secret(candidate: &str, secret: &str) -> bool {
     bool::from(candidate.as_bytes().ct_eq(secret.as_bytes()))
 }
 

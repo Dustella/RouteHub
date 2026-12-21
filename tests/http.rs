@@ -219,6 +219,185 @@ async fn basic_auth_challenges_before_serving_and_keeps_credentials_out_of_scrip
     assert_eq!(get("/list").basic_auth("new-reader", Some("pass:word")).send().await.unwrap().status(), StatusCode::OK);
 }
 
+const WRITER: &str = "test-write-key-only-for-temporary-pastes";
+
+async fn paste_hub() -> Hub {
+    use argon2::password_hash::{PasswordHasher, SaltString};
+    use argon2::{Algorithm, Argon2, Params, Version};
+    let salt = SaltString::encode_b64(b"test-only-salt").unwrap();
+    let hasher = Argon2::new(Algorithm::Argon2id, Version::V0x13, Params::new(64, 1, 1, None).unwrap());
+    let hash = hasher.hash_password(b"secret", &salt).unwrap();
+    let toml = format!(
+        r#"
+        [auth.read]
+        type = "basic"
+        realm = "files.example"
+        username = "reader"
+        password_hash = "{hash}"
+        [pastes]
+        host = "FILES.example"
+        auth = "read"
+        write_token = "{WRITER}"
+        directory = "."
+        [[route]]
+        host = "files.example"
+        path = "/app/config.yaml"
+        paste = "config.yaml"
+        language = "yaml"
+        auth = "read"
+        [[route]]
+        path = "/"
+        redirect = "https://example.org"
+    "#
+    );
+    Hub::start(&toml, &[("config.yaml", "ports: [80]\r\n")]).await
+}
+
+#[tokio::test]
+async fn private_library_requires_separate_write_authority_and_preserves_managed_files() {
+    let hub = paste_hub().await;
+    let api = "/-/api/pastes/app/config.yaml";
+    let read = |path: &str| hub.client.get(format!("{}{path}", hub.base)).header("host", "files.example:8080");
+    for path in ["/", "/-/view/app/config.yaml", "/-/pastes", "/-/api/pastes", api] {
+        assert_eq!(read(path).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(hub.get("/").await.status(), StatusCode::FOUND);
+    assert_eq!(hub.get(api).await.status(), StatusCode::NOT_FOUND);
+    let get = |path: &str| read(path).basic_auth("reader", Some("secret"));
+    let list: serde_json::Value = json(get("/-/api/pastes").send().await.unwrap()).await;
+    assert_eq!(list["items"][0]["path"], "/app/config.yaml");
+    assert_eq!(list["items"][0]["managed"], true);
+    assert!(list["items"][0].get("content").is_none());
+    let doc: serde_json::Value = json(get(api).send().await.unwrap()).await;
+    let tag = doc["etag"].as_str().unwrap();
+    assert_eq!(doc["content"], "ports: [80]\r\n");
+    let put = || hub.client.put(format!("{}{api}", hub.base)).header("host", "files.example").header("if-match", tag);
+    let query = hub
+        .client
+        .put(format!("{}{api}?token={WRITER}", hub.base))
+        .header("host", "files.example")
+        .header("if-match", tag);
+    for unauthorized in [put().basic_auth("reader", Some("secret")), query, put().bearer_auth("bad")] {
+        assert_eq!(unauthorized.body("ports: [443]").send().await.unwrap().status(), StatusCode::FORBIDDEN);
+    }
+    let delete = hub
+        .client
+        .delete(format!("{}{api}", hub.base))
+        .header("host", "files.example")
+        .header("if-match", tag)
+        .bearer_auth(WRITER);
+    assert_eq!(delete.send().await.unwrap().status(), StatusCode::CONFLICT);
+    assert_eq!(
+        put().bearer_auth(WRITER).body("ports: [").send().await.unwrap().status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(get("/app/config.yaml").send().await.unwrap().text().await.unwrap(), "ports: [80]\r\n");
+    assert_eq!(put().bearer_auth(WRITER).body("ports: [443]\r\n").send().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(get("/app/config.yaml").send().await.unwrap().text().await.unwrap(), "ports: [443]\r\n");
+    let latest: serde_json::Value = json(get(api).send().await.unwrap()).await;
+    let path = hub.config.with_file_name("config.yaml");
+    let backup = std::fs::read_dir(hub.config.with_file_name("previous")).unwrap().next().unwrap().unwrap().path();
+    assert_eq!(std::fs::read(backup).unwrap(), b"ports: [80]\r\n");
+    std::fs::write(&path, "ports: [8443]").unwrap();
+    let stale = hub
+        .client
+        .put(format!("{}{api}", hub.base))
+        .header("host", "files.example")
+        .header("if-match", latest["etag"].as_str().unwrap())
+        .bearer_auth(WRITER)
+        .body("ports: [8080]");
+    assert_eq!(stale.send().await.unwrap().status(), StatusCode::PRECONDITION_FAILED);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "ports: [8443]");
+}
+
+#[tokio::test]
+async fn conditional_paste_writes_survive_reload_and_never_overwrite_a_competing_save() {
+    let hub = paste_hub().await;
+    let url = format!("{}/-/api/pastes/p/demo.rs", hub.base);
+    let put = || hub.client.put(&url).header("host", "files.example").bearer_auth(WRITER);
+    let create = || put().header("if-none-match", "*");
+    let get = || hub.client.get(&url).header("host", "files.example").bearer_auth(WRITER);
+    let delete =
+        |tag: &str| hub.client.delete(&url).header("host", "files.example").bearer_auth(WRITER).header("if-match", tag);
+    assert_eq!(put().body("first").send().await.unwrap().status(), StatusCode::PRECONDITION_REQUIRED);
+    for invalid in [vec![0xff], Vec::new(), b" \n\t".to_vec()] {
+        assert_eq!(create().body(invalid).send().await.unwrap().status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    assert_eq!(create().body(vec![b'x'; 1_048_577]).send().await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let created = hub
+        .client
+        .put(format!("{url}?title=示例&language=rust"))
+        .header("host", "files.example")
+        .bearer_auth(WRITER)
+        .header("if-none-match", "*")
+        .body("fn main() {}\n")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let tag = created.headers()["etag"].to_str().unwrap().to_owned();
+    assert_eq!(create().body("duplicate").send().await.unwrap().status(), StatusCode::PRECONDITION_FAILED);
+    hub.app.reload().unwrap();
+    let doc: serde_json::Value = json(get().send().await.unwrap()).await;
+    assert_eq!(doc["title"], "示例");
+    assert_eq!(doc["language"], "rust");
+    assert_eq!(doc["content"], "fn main() {}\n");
+    let change = |body| put().header("if-match", tag.as_str()).body(body).send();
+    let (a, b) = tokio::join!(change("one"), change("two"));
+    let mut results = [a.unwrap().status(), b.unwrap().status()];
+    results.sort();
+    assert_eq!(results, [StatusCode::OK, StatusCode::PRECONDITION_FAILED]);
+    assert_eq!(delete(&tag).send().await.unwrap().status(), StatusCode::PRECONDITION_FAILED);
+    let doc: serde_json::Value = json(get().send().await.unwrap()).await;
+    assert!(matches!(doc["content"].as_str(), Some("one" | "two")));
+    assert_eq!(delete(doc["etag"].as_str().unwrap()).send().await.unwrap().status(), StatusCode::NO_CONTENT);
+    hub.app.reload().unwrap();
+    assert_eq!(get().send().await.unwrap().status(), StatusCode::NOT_FOUND);
+    let backup = std::fs::read_dir(hub.config.with_file_name("previous")).unwrap().next().unwrap().unwrap().path();
+    std::fs::copy(&backup, hub.config.with_file_name("records").join(backup.file_name().unwrap())).unwrap();
+    let restored: serde_json::Value = json(get().send().await.unwrap()).await;
+    assert_eq!(restored["content"], doc["content"]);
+    assert_eq!(restored["title"], "示例");
+}
+
+#[tokio::test]
+async fn dynamic_urls_are_distinct_and_stay_inside_the_paste_namespace() {
+    let hub = paste_hub().await;
+    for (name, data) in [("Readme", "alpha"), ("readme", "beta")] {
+        let url = format!("{}/-/api/pastes/p/{name}", hub.base);
+        let created = hub
+            .client
+            .put(url)
+            .header("host", "files.example")
+            .bearer_auth(WRITER)
+            .header("if-none-match", "*")
+            .body(data)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+    }
+    for (name, data) in [("Readme", "alpha"), ("readme", "beta")] {
+        let url = format!("{}/-/api/pastes/p/{name}", hub.base);
+        let item: serde_json::Value =
+            json(hub.client.get(url).header("host", "files.example").bearer_auth(WRITER).send().await.unwrap()).await;
+        assert_eq!(item["content"], data);
+    }
+    for key in ["/app/other.yaml", "/p/a/b", "/p/%2F", "/p/bad..txt", "/p/.hidden", "/p/-dir"] {
+        let response = hub
+            .client
+            .put(format!("{}/-/api/pastes{key}", hub.base))
+            .header("host", "files.example")
+            .bearer_auth(WRITER)
+            .header("if-none-match", "*")
+            .body("invalid")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY, "{key}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn script_receives_request_and_its_secrets() {
     let hub = Hub::start(

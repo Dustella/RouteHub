@@ -55,3 +55,11 @@ limits = { timeout_ms = 20000 }
 # title = "App configuration"
 # language = "yaml"
 # auth = "personal"
+#
+# Optional private editor for this host. Provision the store and each managed
+# file's parent directory as writable by RouteHub. Keep routehub.toml read-only.
+# [pastes]
+# host = "files.example.org"
+# auth = "personal"
+# directory = "/var/lib/routehub"
+# write_token = { env = "PASTE_WRITE_TOKEN" }

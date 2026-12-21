@@ -13,6 +13,8 @@ use serde::Deserialize;
 
 use crate::auth::Auth;
 use crate::engine;
+use crate::pastes::Site;
+use crate::store::{Managed, Store};
 
 const REDIRECT_STATUSES: [u16; 5] = [301, 302, 303, 307, 308];
 const MIB: usize = 1024 * 1024;
@@ -29,6 +31,7 @@ struct RawConfig {
     #[serde(default)]
     limits: RawLimits,
     admin: Option<RawAdmin>,
+    pastes: Option<RawPastes>,
     #[serde(default)]
     auth: BTreeMap<String, RawAuth>,
     #[serde(default, rename = "route")]
@@ -39,6 +42,15 @@ struct RawConfig {
 #[serde(deny_unknown_fields)]
 struct RawAdmin {
     token: SecretSource,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPastes {
+    host: String,
+    auth: String,
+    write_token: SecretSource,
+    directory: PathBuf,
 }
 
 fn default_listen() -> SocketAddr {
@@ -170,6 +182,7 @@ pub struct Config {
     pub listen: SocketAddr,
     pub max_concurrent_scripts: usize,
     pub routes: Routes,
+    pub(crate) pastes: Option<Site>,
     /// The config file and every script: a change to any of them triggers a reload.
     pub watched: Vec<PathBuf>,
     admin_token: Option<String>,
@@ -266,6 +279,86 @@ impl Routes {
     }
 }
 
+fn normalize_host(mut host: String) -> anyhow::Result<String> {
+    host.make_ascii_lowercase();
+    if host.ends_with('.') {
+        host.pop();
+    }
+    ensure!(
+        host.len() <= 253
+            && host.split('.').all(|label| {
+                (1..=63).contains(&label.len())
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            }),
+        "host must be a DNS name without a scheme or port"
+    );
+    Ok(host)
+}
+
+impl RawPastes {
+    fn build(
+        self,
+        base: &Path,
+        routes: &mut Routes,
+        policies: &HashMap<String, Auth>,
+        admin: Option<&str>,
+    ) -> anyhow::Result<Site> {
+        let host = normalize_host(self.host)?;
+        let Some(Auth::Basic(reader)) = policies.get(&self.auth) else {
+            bail!("pastes.auth must name a Basic policy");
+        };
+        let writer = self.write_token.resolve()?;
+        ensure!(
+            writer.len() >= 32 && writer.bytes().all(|b| b.is_ascii_graphic()),
+            "pastes.write_token requires at least 32 visible ASCII characters"
+        );
+        ensure!(admin != Some(writer.as_str()), "write and admin tokens must differ");
+        for paths in routes.hosts.values().chain([&routes.default]) {
+            for route in paths.exact.values().chain(paths.prefixes.iter().map(|(_, route)| route)) {
+                ensure!(
+                    !matches!(&route.auth, Some(Auth::Token(t)) if t.as_ref() == writer),
+                    "write and route tokens must differ"
+                );
+            }
+        }
+        // Reserve even an empty collection's host, keeping unscoped routes off the editor origin.
+        let paths = routes.hosts.entry(host.clone()).or_default();
+        ensure!(paths.prefixes.is_empty(), "paste host cannot contain prefix routes");
+        let mut managed = Vec::with_capacity(paths.exact.len());
+        for route in paths.exact.values() {
+            let Action::Paste { file, title, language } = &route.action else {
+                bail!("paste host can only contain paste routes");
+            };
+            ensure!(
+                matches!(&route.auth, Some(Auth::Basic(auth)) if Arc::ptr_eq(reader, auth)),
+                "paste {} must use auth policy {}",
+                route.path,
+                self.auth
+            );
+            let path = &route.path;
+            ensure!(
+                path != "/p"
+                    && !path.starts_with("/p/")
+                    && path[1..].split('/').all(|part| {
+                        !matches!(part, "" | "." | "..")
+                            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                    }),
+                "unsupported or reserved managed paste path {path}"
+            );
+            managed.push(Managed {
+                path: path.clone(),
+                file: file.clone(),
+                title: title.clone().unwrap_or_else(|| path[1..].to_owned()),
+                language: language.clone().unwrap_or_else(|| "text".into()),
+            });
+        }
+        let store = Store::new(base.join(self.directory), managed)?;
+        Ok(Site { host, reader: reader.clone(), writer, store: Arc::new(store) })
+    }
+}
+
 pub fn load(path: &Path) -> anyhow::Result<Config> {
     let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let raw: RawConfig = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
@@ -285,23 +378,7 @@ pub fn load(path: &Path) -> anyhow::Result<Config> {
     for mut raw_route in raw.routes {
         let paths = match raw_route.host.take() {
             None => &mut routes.default,
-            Some(mut host) => {
-                host.make_ascii_lowercase();
-                if host.ends_with('.') {
-                    host.pop();
-                }
-                ensure!(
-                    host.len() <= 253
-                        && host.split('.').all(|label| {
-                            (1..=63).contains(&label.len())
-                                && !label.starts_with('-')
-                                && !label.ends_with('-')
-                                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                        }),
-                    "host must be a DNS name without a scheme or port"
-                );
-                routes.hosts.entry(host).or_default()
-            }
+            Some(host) => routes.hosts.entry(normalize_host(host)?).or_default(),
         };
         let path = raw_route.path.clone();
         let route = build_route(raw_route, base, raw.limits, &mut watched, &policies)
@@ -318,7 +395,19 @@ pub fn load(path: &Path) -> anyhow::Result<Config> {
         paths.prefixes.sort_by_key(|(prefix, _)| std::cmp::Reverse(prefix.len()));
     }
 
-    Ok(Config { listen: raw.listen, max_concurrent_scripts: raw.max_concurrent_scripts, routes, watched, admin_token })
+    let pastes = raw
+        .pastes
+        .map(|site| site.build(base, &mut routes, &policies, admin_token.as_deref()))
+        .transpose()
+        .context("pastes")?;
+    Ok(Config {
+        listen: raw.listen,
+        max_concurrent_scripts: raw.max_concurrent_scripts,
+        routes,
+        watched,
+        admin_token,
+        pastes,
+    })
 }
 
 fn build_route(
